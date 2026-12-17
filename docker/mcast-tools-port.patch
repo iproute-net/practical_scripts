@@ -1,0 +1,793 @@
+--- a/mcast_tools/common.py	2026-12-17 10:00:00.039917249 +0100
++++ b/mcast_tools/common.py	2026-12-17 10:00:06.339662757 +0100
+@@ -44,6 +44,39 @@
+ HEADER_STRUCT = struct.Struct("!IIQQIHBB")
+ HEADER_SIZE = HEADER_STRUCT.size  # 32
+ 
++DEFAULT_PORT = 0x4D43  # 19779, "MC"
++
++
++def parse_ports(spec: Optional[str]) -> list[int]:
++    """Parse a --port value: "18110", "18110,18111" or "18110-18115" (mixable).
++
++    Returns an ordered, de-duplicated list. None/empty -> [DEFAULT_PORT].
++    """
++    if spec is None or not str(spec).strip():
++        return [DEFAULT_PORT]
++    ports: list[int] = []
++    for part in str(spec).split(","):
++        part = part.strip()
++        if not part:
++            continue
++        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
++        if not m:
++            raise ValueError(f"invalid port spec '{part}' (use 18110, 18110,18111 or 18110-18115)")
++        lo = int(m.group(1))
++        hi = int(m.group(2)) if m.group(2) else lo
++        if lo > hi:
++            raise ValueError(f"invalid port range '{part}' (start > end)")
++        if lo < 1 or hi > 65535:
++            raise ValueError(f"port out of range 1-65535: '{part}'")
++        if hi - lo >= 256:
++            raise ValueError(f"port range '{part}' too large (max 256 ports)")
++        for pt in range(lo, hi + 1):
++            if pt not in ports:
++                ports.append(pt)
++    if not ports:
++        raise ValueError("empty --port value")
++    return ports
++
+ assert HEADER_SIZE == 32, f"Header size drift: {HEADER_SIZE}"
+ 
+ 
+--- a/mcast_tools/__init__.py	2026-12-17 10:00:00.039917249 +0100
++++ b/mcast_tools/__init__.py	2026-12-17 10:02:49.291466959 +0100
+@@ -1,3 +1,3 @@
+ """mcast-tools — friendly multicast send/receive tools for lab environments."""
+ 
+-__version__ = "0.2.2"
++__version__ = "0.2.2+port"
+--- a/mcast_tools/receiver.py	2026-12-17 10:00:00.039917249 +0100
++++ b/mcast_tools/receiver.py	2026-12-17 10:02:31.313565356 +0100
+@@ -39,6 +39,7 @@
+ 
+ from . import __version__
+ from .common import (
++    DEFAULT_PORT,
+     HEADER_SIZE,
+     MCAST_JOIN_SOURCE_GROUP,
+     PacketHeader,
+@@ -54,6 +55,7 @@
+     needs_explicit_interface,
+     pack_group_source_req,
+     pack_ipv6_mreq,
++    parse_ports,
+     parse_proc_net_igmp,
+     read_force_igmp_version,
+     read_force_mld_version,
+@@ -87,7 +89,7 @@
+ CMSG_IPV6_HOPLIMIT = 52
+ CMSG_IPV6_TCLASS = 67
+ 
+-MCAST_PORT = 0x4D43  # 19779, matches sender
++MCAST_PORT = DEFAULT_PORT  # 19779, default when --port is not given
+ DEFAULT_STALL_TIMEOUT = 3.0  # seconds
+ DEFAULT_IGMP_VERSION = 3
+ # MLDv1 ≈ IGMPv2 (ASM only); MLDv2 ≈ IGMPv3 (adds SSM). No MLD analog of IGMPv1.
+@@ -274,6 +276,15 @@
+         help="Interface to join on (default: chosen by routing table)",
+     )
+     parser.add_argument(
++        "--port", "-p",
++        default=None,
++        help=(
++            "UDP port(s) to listen on. Single (18110), list (18110,18120) or "
++            "range (18110-18115), mixable. One socket + independent loss/gap "
++            f"tracking per port. Default: {DEFAULT_PORT}"
++        ),
++    )
++    parser.add_argument(
+         "--stall-timeout",
+         type=float,
+         default=DEFAULT_STALL_TIMEOUT,
+@@ -311,6 +322,7 @@
+     group: str,
+     source: Optional[str],
+     interface_ip: Optional[str],
++    port: int = MCAST_PORT,
+ ) -> socket.socket:
+     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+@@ -338,7 +350,7 @@
+     # Bind to the multicast address + port. Binding to the group address rather
+     # than INADDR_ANY makes the kernel filter by destination IP for us, so we
+     # only receive traffic destined to this exact group.
+-    sock.bind((group, MCAST_PORT))
++    sock.bind((group, port))
+ 
+     # Determine the interface address to use for the join.
+     iface_addr = interface_ip if interface_ip else "0.0.0.0"
+@@ -369,6 +381,7 @@
+     group_addr: ipaddress.IPv6Address,
+     source: Optional[str],
+     ifindex: Optional[int],
++    port: int = MCAST_PORT,
+ ) -> socket.socket:
+     """IPv6 sibling of setup_receiver_socket.
+ 
+@@ -408,7 +421,7 @@
+ 
+     # Bind to the group address + port — same dest-filtering trick as v4.
+     # The 4-tuple's scope_id matters for link-local groups.
+-    sock.bind((str(unscoped), MCAST_PORT, 0, idx))
++    sock.bind((str(unscoped), port, 0, idx))
+ 
+     if source:
+         # SSM: (S,G) join via MCAST_JOIN_SOURCE_GROUP + group_source_req
+@@ -603,6 +616,112 @@
+ # Dashboard rendering
+ # ---------------------------------------------------------------------------
+ 
++def _fmt_port_list(ports: list) -> str:
++    """Compact display: [18110,18111,18112,18120] -> 18110-18112,18120."""
++    out, start, prev = [], None, None
++    for pt in sorted(ports):
++        if start is None:
++            start = prev = pt
++        elif pt == prev + 1:
++            prev = pt
++        else:
++            out.append(str(start) if start == prev else f"{start}-{prev}")
++            start = prev = pt
++    out.append(str(start) if start == prev else f"{start}-{prev}")
++    return ",".join(out)
++
++
++def _port_status(st: ReceiverStats, stall_timeout: float) -> str:
++    age = st.time_since_last_packet()
++    if st.packets_recv == 0:
++        return "[yellow]● WAITING[/]"
++    if st.currently_stalled:
++        return f"[bold red]● STALLED[/] [dim]({age:.1f}s)[/]"
++    if age is not None and age >= stall_timeout / 2:
++        return f"[yellow]● RECEIVING[/] [dim]({age:.1f}s ago)[/]"
++    return "[green]● RECEIVING[/]"
++
++
++def _render_multi_port(cfg: Table, port_stats: list, stall_timeout: float) -> Panel:
++    pt = Table(box=None, padding=(0, 1), show_edge=False)
++    pt.add_column("Port", style="bold magenta", justify="right")
++    pt.add_column("Status", no_wrap=True)
++    pt.add_column("Packets", justify="right")
++    pt.add_column("pps", justify="right", no_wrap=True)
++    pt.add_column("Lost", justify="right")
++    pt.add_column("Dup", justify="right")
++    pt.add_column("Reord", justify="right")
++    pt.add_column("Gaps", justify="right")
++    pt.add_column("Hops", justify="right")
++    pt.add_column("Source", style="dim", no_wrap=True, overflow="ellipsis")
++    tot_pk = tot_lost = tot_dup = tot_re = tot_gaps = 0
++    tot_bytes = 0
++    tot_rate = 0.0
++    n_ok = n_wait = n_stall = 0
++    for port, st in port_stats:
++        tot_pk += st.packets_recv
++        tot_bytes += st.bytes_recv
++        tot_lost += st.packets_lost_total
++        tot_dup += st.duplicates
++        tot_re += st.reordered
++        tot_gaps += st.gaps
++        rate = st.current_pps()
++        tot_rate += rate
++        if st.packets_recv == 0:
++            n_wait += 1
++        elif st.currently_stalled:
++            n_stall += 1
++        else:
++            n_ok += 1
++        hops = (
++            str(st.last_orig_ttl - st.last_recv_ttl)
++            if st.last_recv_ttl is not None and st.last_orig_ttl is not None
++            else "-"
++        )
++        pt.add_row(
++            str(port),
++            _port_status(st, stall_timeout),
++            f"{st.packets_recv:,}",
++            f"{rate:.1f}",
++            f"[red]{st.packets_lost_total:,}[/]" if st.packets_lost_total else "0",
++            f"[yellow]{st.duplicates}[/]" if st.duplicates else "0",
++            f"[yellow]{st.reordered}[/]" if st.reordered else "0",
++            f"[red]{st.gaps}[/]" if st.gaps else "0",
++            hops,
++            st.last_src_addr or "-",
++        )
++    pt.add_row(
++        "[bold]total[/]", "", f"[bold]{tot_pk:,}[/]", f"[bold]{tot_rate:.1f}[/]",
++        str(tot_lost), str(tot_dup), str(tot_re), str(tot_gaps), "", "",
++    )
++    summ = Table.grid(padding=(0, 2))
++    summ.add_column(style="dim", no_wrap=True)
++    summ.add_column()
++    summ.add_row(
++        "Ports:",
++        f"[green]{n_ok} receiving[/]  "
++        + (f"[red]{n_stall} stalled[/]  " if n_stall else "")
++        + (f"[yellow]{n_wait} waiting[/]" if n_wait else ""),
++    )
++    summ.add_row("Bytes recv:", f"{tot_bytes:,}  [dim]({fmt_bytes(tot_bytes)})[/]")
++    elapsed = max((st.elapsed() for _, st in port_stats), default=0.0)
++    summ.add_row("Elapsed:", fmt_duration(elapsed))
++    body = Table.grid(padding=(0, 0))
++    body.add_column()
++    body.add_row(cfg)
++    body.add_row(Text("─" * 60, style="dim"))
++    body.add_row(summ)
++    body.add_row(Text("─" * 60, style="dim"))
++    body.add_row(Text("Per port", style="bold dim"))
++    body.add_row(pt)
++    return Panel(
++        body,
++        title="[bold]mcast-receive[/]",
++        subtitle="[dim]Ctrl-C to stop[/]",
++        border_style="cyan",
++    )
++
++
+ def render_dashboard(
+     group: str,
+     group_class: str,
+@@ -617,7 +736,10 @@
+     running: bool,
+     proto_label: str = "IGMP",
+     observed_note: str = "observed: unknown",
++    ports: Optional[list] = None,
++    port_stats: Optional[list] = None,
+ ) -> Panel:
++    ports = ports or [DEFAULT_PORT]
+     cfg = Table.grid(padding=(0, 2))
+     cfg.add_column(style="dim", no_wrap=True)
+     cfg.add_column()
+@@ -628,6 +750,10 @@
+     else:
+         cfg.add_row("Source:", "[dim](any)[/]")
+     cfg.add_row("Join type:", join_type)
++    if len(ports) == 1:
++        cfg.add_row("Port:", f"[bold magenta]{ports[0]}[/]  [dim](UDP)[/]")
++    else:
++        cfg.add_row("Ports:", f"[bold magenta]{_fmt_port_list(ports)}[/]  [dim]({len(ports)} sockets, UDP)[/]")
+     iface_str = interface if interface else "[dim]routing default[/]"
+     if iface_ip:
+         iface_str += f"  [dim]({iface_ip})[/]"
+@@ -646,6 +772,9 @@
+         igmp_str = f"v{requested_igmp} requested  [dim]({observed_note})[/]"
+     cfg.add_row(f"{proto_label} version:", igmp_str)
+ 
++    if port_stats and len(port_stats) > 1:
++        return _render_multi_port(cfg, port_stats, stall_timeout)
++
+     # ----- live section -----
+     live = Table.grid(padding=(0, 2))
+     live.add_column(style="dim", no_wrap=True)
+@@ -902,6 +1031,12 @@
+             "but no source specified. Most networks ignore (*,G) joins on this range."
+         )
+ 
++    try:
++        ports = parse_ports(args.port)
++    except ValueError as e:
++        console.print(f"[red]error:[/] {e}")
++        return 2
++
+     # ---- Resolve interface ------------------------------------------------
+     iface_name = args.interface
+     iface_ip: Optional[str] = None
+@@ -989,21 +1124,27 @@
+                 )
+ 
+     # ---- Set up socket and join ------------------------------------------
++    socks: list = []
+     try:
+-        if is_v6:
+-            sock = setup_receiver_socket_v6(
+-                group_addr=group_addr,
+-                source=source_ip,
+-                ifindex=ifindex,
+-            )
+-        else:
+-            sock = setup_receiver_socket(
+-                group=group_host,
+-                source=source_ip,
+-                interface_ip=iface_ip,
+-            )
++        for pt in ports:
++            if is_v6:
++                socks.append(setup_receiver_socket_v6(
++                    group_addr=group_addr,
++                    source=source_ip,
++                    ifindex=ifindex,
++                    port=pt,
++                ))
++            else:
++                socks.append(setup_receiver_socket(
++                    group=group_host,
++                    source=source_ip,
++                    interface_ip=iface_ip,
++                    port=pt,
++                ))
+     except OSError as e:
+-        console.print(f"[red]socket/join failed:[/] {e}")
++        for sk in socks:
++            sk.close()
++        console.print(f"[red]socket/join failed (port {ports[len(socks)]}):[/] {e}")
+         if version_forced and saved_force is not None and iface_name:
+             write_force(iface_name, saved_force)
+         return 1
+@@ -1018,7 +1159,8 @@
+         f"(S,G) — SSM — source {source_ip}" if source_ip else "(*,G) — ASM"
+     )
+ 
+-    stats = ReceiverStats()
++    port_stats = [(pt, ReceiverStats()) for pt in ports]
++    stats = port_stats[0][1]
+     stop_event = threading.Event()
+ 
+     def handle_signal(signum, frame):
+@@ -1030,28 +1172,33 @@
+ 
+     if args.quiet:
+         console.print(
+-            f"mcast-receive: joining {group_host}"
++            f"mcast-receive: joining {group_host} port {_fmt_port_list(ports)}"
+             + (f" source {source_ip}" if source_ip else "")
+             + f" on {iface_name or 'routing default'} as {proto_label}v{version}"
+         )
+ 
+-    recv_thread = threading.Thread(
+-        target=recv_loop,
+-        kwargs=dict(
+-            sock=sock,
+-            stats=stats,
+-            stop_event=stop_event,
+-            stall_timeout=args.stall_timeout,
+-            duration=args.duration,
+-        ),
+-        daemon=True,
+-        name="mcast-receive-rx",
+-    )
+-    recv_thread.start()
++    threads = [
++        threading.Thread(
++            target=recv_loop,
++            kwargs=dict(
++                sock=sk,
++                stats=pst,
++                stop_event=stop_event,
++                stall_timeout=args.stall_timeout,
++                duration=args.duration,
++            ),
++            daemon=True,
++            name=f"mcast-receive-rx-{pt}",
++        )
++        for sk, (pt, pst) in zip(socks, port_stats)
++    ]
++    for t in threads:
++        t.start()
+ 
+     try:
+         if args.quiet:
+-            recv_thread.join()
++            for t in threads:
++                t.join()
+         else:
+             with Live(
+                 render_dashboard(
+@@ -1072,12 +1219,14 @@
+                     running=True,
+                     proto_label=proto_label,
+                     observed_note=observed_note,
++                    ports=ports,
++                    port_stats=port_stats,
+                 ),
+                 console=console,
+                 refresh_per_second=4,
+                 transient=False,
+             ) as live:
+-                while recv_thread.is_alive():
++                while any(t.is_alive() for t in threads):
+                     live.update(
+                         render_dashboard(
+                             group=group_host,
+@@ -1097,15 +1246,26 @@
+                             running=True,
+                             proto_label=proto_label,
+                             observed_note=observed_note,
++                            ports=ports,
++                            port_stats=port_stats,
+                         )
+                     )
+-                    recv_thread.join(timeout=0.25)
++                    threads[0].join(timeout=0.25)
+     finally:
+-        sock.close()
++        for sk in socks:
++            sk.close()
+         if version_forced and saved_force is not None and iface_name:
+             write_force(iface_name, saved_force)
+ 
+     # ---- Final summary ----------------------------------------------------
++    sts = [st for _, st in port_stats]
++    t_recv = sum(st.packets_recv for st in sts)
++    t_bytes = sum(st.bytes_recv for st in sts)
++    t_lost = sum(st.packets_lost_total for st in sts)
++    t_dup = sum(st.duplicates for st in sts)
++    t_reord = sum(st.reordered for st in sts)
++    t_gaps = sum(st.gaps for st in sts)
++    t_elapsed = max(st.elapsed() for st in sts)
+     if args.json:
+         summary = {
+             "tool": "mcast-receive",
+@@ -1115,29 +1275,45 @@
+             "source": source_ip,
+             "interface": iface_name,
+             ("mld_version_requested" if is_v6 else "igmp_version_requested"): version,
+-            "elapsed_s": stats.elapsed(),
+-            "packets_recv": stats.packets_recv,
+-            "bytes_recv": stats.bytes_recv,
+-            "packets_lost": stats.packets_lost_total,
+-            "duplicates": stats.duplicates,
+-            "reordered": stats.reordered,
+-            "gaps": stats.gaps,
+-            "sender_restarts": stats.sender_restarts,
+-            "senders_seen": len(stats.senders),
+-            "foreign_packets": stats.foreign_packets,
++            "elapsed_s": t_elapsed,
++            "packets_recv": t_recv,
++            "bytes_recv": t_bytes,
++            "packets_lost": t_lost,
++            "duplicates": t_dup,
++            "reordered": t_reord,
++            "gaps": t_gaps,
++            "sender_restarts": sum(st.sender_restarts for st in sts),
++            "senders_seen": len({sid for st in sts for sid in st.senders}),
++            "foreign_packets": sum(st.foreign_packets for st in sts),
+             "last_recv_ttl": stats.last_recv_ttl,
+             "last_orig_ttl": stats.last_orig_ttl,
+             "last_recv_dscp": stats.last_recv_dscp,
+             "last_orig_dscp": stats.last_orig_dscp,
++            "ports": ports,
++            "per_port": {
++                str(pt): {
++                    "packets_recv": st.packets_recv,
++                    "bytes_recv": st.bytes_recv,
++                    "packets_lost": st.packets_lost_total,
++                    "duplicates": st.duplicates,
++                    "reordered": st.reordered,
++                    "gaps": st.gaps,
++                }
++                for pt, st in port_stats
++            },
+         }
+         print(json.dumps(summary))
+     elif args.quiet:
+         console.print(
+-            f"recv {stats.packets_recv:,} packets / "
+-            f"{fmt_bytes(stats.bytes_recv)} in "
+-            f"{fmt_duration(stats.elapsed())} "
+-            f"(lost={stats.packets_lost_total}, dup={stats.duplicates}, "
+-            f"reorder={stats.reordered}, gaps={stats.gaps})"
++            f"recv {t_recv:,} packets / "
++            f"{fmt_bytes(t_bytes)} in "
++            f"{fmt_duration(t_elapsed)} "
++            f"(lost={t_lost}, dup={t_dup}, "
++            f"reorder={t_reord}, gaps={t_gaps})"
++            + (
++                "  [" + ", ".join(f"{pt}: {st.packets_recv:,}" for pt, st in port_stats) + "]"
++                if len(ports) > 1 else ""
++            )
+         )
+ 
+     return 0
+--- a/mcast_tools/sender.py	2026-12-17 10:00:00.039917249 +0100
++++ b/mcast_tools/sender.py	2026-12-17 10:02:31.313902601 +0100
+@@ -33,6 +33,7 @@
+ 
+ from . import __version__
+ from .common import (
++    DEFAULT_PORT,
+     HEADER_SIZE,
+     RouteInfo,
+     classify_multicast_group,
+@@ -45,6 +46,7 @@
+     make_packet,
+     needs_explicit_interface,
+     parse_dscp,
++    parse_ports,
+     parse_rate,
+     split_scope,
+     tos_byte_from_dscp,
+@@ -59,7 +61,7 @@
+ DEFAULT_SIZE = 200
+ DEFAULT_DSCP = 0
+ SLIDING_WINDOW = 5.0  # seconds for "current rate" calculation
+-MCAST_PORT = 0x4D43  # 19779, "MC" — matches receiver
++MCAST_PORT = DEFAULT_PORT  # 19779, "MC" — default when --port is not given
+ 
+ # IPv6 traffic class — same DSCP layout as the v4 TOS byte. getattr in case
+ # an exotic Python build doesn't expose it (Linux value: 67).
+@@ -160,6 +162,15 @@
+         help="Egress interface name (default: chosen by routing table)",
+     )
+     parser.add_argument(
++        "--port", "-p",
++        default=None,
++        help=(
++            "UDP destination port(s). Single (18110), list (18110,18120) or "
++            f"range (18110-18115), mixable. One stream per port, each with its "
++            f"own sequence numbers; --rate/--size apply PER PORT. Default: {DEFAULT_PORT}"
++        ),
++    )
++    parser.add_argument(
+         "--no-loopback",
+         action="store_true",
+         help="Disable IP_MULTICAST_LOOP (don't deliver to local receivers)",
+@@ -400,6 +411,46 @@
+ # Dashboard rendering
+ # ---------------------------------------------------------------------------
+ 
++def _fmt_port_list(ports: list) -> str:
++    """Compact display: [18110,18111,18112,18120] -> 18110-18112,18120."""
++    out, start, prev = [], None, None
++    for pt in sorted(ports):
++        if start is None:
++            start = prev = pt
++        elif pt == prev + 1:
++            prev = pt
++        else:
++            out.append(str(start) if start == prev else f"{start}-{prev}")
++            start = prev = pt
++    out.append(str(start) if start == prev else f"{start}-{prev}")
++    return ",".join(out)
++
++
++class AggregateStats:
++    """Read-only sum of per-port SenderStats, for the shared dashboard rows."""
++
++    def __init__(self, parts: list):
++        self.parts = parts
++
++    @property
++    def packets_sent(self) -> int:
++        return sum(p.packets_sent for p in self.parts)
++
++    @property
++    def bytes_sent(self) -> int:
++        return sum(p.bytes_sent for p in self.parts)
++
++    @property
++    def errors(self) -> int:
++        return sum(p.errors for p in self.parts)
++
++    def elapsed(self) -> float:
++        return max((p.elapsed() for p in self.parts), default=0.0)
++
++    def current_pps(self) -> float:
++        return sum(p.current_pps() for p in self.parts)
++
++
+ def render_dashboard(
+     group: str,
+     group_class: str,
+@@ -415,6 +466,8 @@
+     running: bool,
+     hop_label: str = "TTL",
+     source: Optional[str] = None,
++    ports: Optional[list] = None,
++    port_stats: Optional[list] = None,
+ ) -> Panel:
+     cfg = Table.grid(padding=(0, 2))
+     cfg.add_column(style="dim", no_wrap=True)
+@@ -430,7 +483,17 @@
+     cfg.add_row(f"{hop_label}:", str(ttl))
+     cfg.add_row("DSCP:", dscp_label(dscp))
+     cfg.add_row("Datagram:", f"{datagram_size} bytes  [dim](header {HEADER_SIZE} + payload {datagram_size - HEADER_SIZE})[/]")
+-    cfg.add_row("Target rate:", f"{fmt_pps(target_pps)}  [dim]({fmt_bps(target_pps * datagram_size * 8)})[/]")
++    ports = ports or [DEFAULT_PORT]
++    if len(ports) == 1:
++        cfg.add_row("Port:", f"[bold magenta]{ports[0]}[/]  [dim](UDP)[/]")
++        cfg.add_row("Target rate:", f"{fmt_pps(target_pps)}  [dim]({fmt_bps(target_pps * datagram_size * 8)})[/]")
++    else:
++        cfg.add_row("Ports:", f"[bold magenta]{_fmt_port_list(ports)}[/]  [dim]({len(ports)} streams, UDP)[/]")
++        cfg.add_row(
++            "Target rate:",
++            f"{fmt_pps(target_pps)} per port  [dim]({fmt_bps(target_pps * datagram_size * 8)} per port, "
++            f"{fmt_bps(target_pps * datagram_size * 8 * len(ports))} total)[/]",
++        )
+     cfg.add_row("Sender ID:", f"[dim]0x{sender_id:08x}[/]")
+ 
+     live = Table.grid(padding=(0, 2))
+@@ -464,6 +527,24 @@
+     body.add_row(cfg)
+     body.add_row(Text("─" * 60, style="dim"))
+     body.add_row(live)
++    if port_stats and len(port_stats) > 1:
++        pt = Table(box=None, padding=(0, 2), show_edge=False)
++        pt.add_column("Port", style="bold magenta", justify="right")
++        pt.add_column("Packets", justify="right")
++        pt.add_column("Bytes", justify="right")
++        pt.add_column("pps", justify="right", no_wrap=True)
++        pt.add_column("Errors", justify="right")
++        for pt_port, pst in port_stats:
++            pt.add_row(
++                str(pt_port),
++                f"{pst.packets_sent:,}",
++                fmt_bytes(pst.bytes_sent),
++                f"{pst.current_pps():.1f}",
++                f"[red]{pst.errors}[/]" if pst.errors else "0",
++            )
++        body.add_row(Text("─" * 60, style="dim"))
++        body.add_row(Text("Per port", style="bold dim"))
++        body.add_row(pt)
+ 
+     return Panel(
+         body,
+@@ -521,7 +602,7 @@
+                 orig_dscp=dscp,
+                 datagram_size=datagram_size,
+             )
+-            sock.sendto(packet, dest)  # port 0x4D43 = 19779, "MC"
++            sock.sendto(packet, dest)  # dest carries the UDP port (--port)
+         except OSError as exc:
+             stats.errors += 1
+             # If the interface goes down etc., back off briefly
+@@ -626,6 +707,12 @@
+         console.print(f"[red]error:[/] {e}")
+         return 2
+ 
++    try:
++        ports = parse_ports(args.port)
++    except ValueError as e:
++        console.print(f"[red]error:[/] {e}")
++        return 2
++
+     # ---- Resolve egress interface ----------------------------------------
+     iface_name = args.interface
+     iface_ip: Optional[str] = None
+@@ -715,10 +802,11 @@
+         console.print(f"[red]socket setup failed:[/] {e}")
+         return 1
+ 
+-    dest = make_send_dest(group_addr, MCAST_PORT, ifindex)
++    dests = [make_send_dest(group_addr, pt, ifindex) for pt in ports]
+ 
+     sender_id = secrets.randbits(32)
+-    stats = SenderStats()
++    port_stats = [(pt, SenderStats()) for pt in ports]
++    stats = port_stats[0][1] if len(ports) == 1 else AggregateStats([st for _, st in port_stats])
+     stop_event = threading.Event()
+ 
+     def handle_signal(signum, frame):
+@@ -733,32 +821,41 @@
+         console.print(
+             f"mcast-send: {group_host} via {iface_name or 'routing default'} "
+             + (f"src={source_ip} " if source_ip else "")
+-            + f"{hop_label}={ttl} DSCP={dscp_label(dscp)} rate={fmt_pps(target_pps)} "
++            + f"port={_fmt_port_list(ports)} "
++            + f"{hop_label}={ttl} DSCP={dscp_label(dscp)} rate={fmt_pps(target_pps)}{' per port' if len(ports) > 1 else ''} "
+             f"size={args.size}B duration={duration}s"
+         )
+ 
+     # ---- Run --------------------------------------------------------------
+-    sender_thread = threading.Thread(
+-        target=send_loop,
+-        kwargs=dict(
+-            sock=sock,
+-            dest=dest,
+-            target_pps=target_pps,
+-            datagram_size=args.size,
+-            ttl=ttl,
+-            dscp=dscp,
+-            sender_id=sender_id,
+-            duration=duration,
+-            stats=stats,
+-            stop_event=stop_event,
+-        ),
+-        daemon=True,
+-        name="mcast-send-tx",
+-    )
+-    sender_thread.start()
++    threads = [
++        threading.Thread(
++            target=send_loop,
++            kwargs=dict(
++                sock=sock,
++                dest=dest,
++                target_pps=target_pps,
++                datagram_size=args.size,
++                ttl=ttl,
++                dscp=dscp,
++                sender_id=sender_id,
++                duration=duration,
++                stats=pst,
++                stop_event=stop_event,
++            ),
++            daemon=True,
++            name=f"mcast-send-tx-{pt}",
++        )
++        for dest, (pt, pst) in zip(dests, port_stats)
++    ]
++    for t in threads:
++        t.start()
++
++    def _alive() -> bool:
++        return any(t.is_alive() for t in threads)
+ 
+     if args.quiet:
+-        sender_thread.join()
++        for t in threads:
++            t.join()
+     else:
+         with Live(
+             render_dashboard(
+@@ -775,13 +872,15 @@
+                 duration=duration,
+                 stats=stats,
+                 source=source_ip,
++                ports=ports,
++                port_stats=port_stats,
+                 running=True,
+             ),
+             console=console,
+             refresh_per_second=4,
+             transient=False,
+         ) as live:
+-            while sender_thread.is_alive():
++            while _alive():
+                 live.update(
+                     render_dashboard(
+                         group=group_host,
+@@ -797,10 +896,12 @@
+                         duration=duration,
+                         stats=stats,
+                         source=source_ip,
++                        ports=ports,
++                        port_stats=port_stats,
+                         running=True,
+                     )
+                 )
+-                sender_thread.join(timeout=0.25)
++                threads[0].join(timeout=0.25)
+             # Final frame with running=False
+             live.update(
+                 render_dashboard(
+@@ -817,6 +918,8 @@
+                     duration=duration,
+                     stats=stats,
+                     source=source_ip,
++                    ports=ports,
++                    port_stats=port_stats,
+                     running=False,
+                 )
+             )
+@@ -843,12 +946,21 @@
+             "packets_sent": stats.packets_sent,
+             "bytes_sent": stats.bytes_sent,
+             "errors": stats.errors,
++            "ports": ports,
++            "per_port": {
++                str(pt): {"packets_sent": pst.packets_sent, "bytes_sent": pst.bytes_sent, "errors": pst.errors}
++                for pt, pst in port_stats
++            },
+         }
+         print(_json.dumps(summary))
+     elif args.quiet:
+         console.print(
+             f"sent {stats.packets_sent:,} packets / {fmt_bytes(stats.bytes_sent)} "
+             f"in {fmt_duration(stats.elapsed())} (errors: {stats.errors})"
++            + (
++                "  [" + ", ".join(f"{pt}: {pst.packets_sent:,}" for pt, pst in port_stats) + "]"
++                if len(ports) > 1 else ""
++            )
+         )
+ 
+     return 0
